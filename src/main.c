@@ -5,6 +5,7 @@
 #include <gui/canvas.h>
 #include <notification/notification_messages.h>
 
+#include "radio.h"
 #include "scd4x.h"
 
 #define TAG "scd41"
@@ -299,7 +300,11 @@ int32_t scd41_sensor_app(void* p) {
     scd41_app_start_sensor(app);
     scd41_app_redraw(app);
 
+    Radio* radio = radio_start();
+
     view_dispatcher_run(app->view_dispatcher);
+
+    radio_stop(radio);
 
     // Cleanup
     scd41_app_set_backlight(app, false);

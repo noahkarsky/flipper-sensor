@@ -27,3 +27,11 @@ Close qFlipper first; it holds the serial port.
 
 If the Flipper says the app is outdated, its firmware changed since the last build.
 Run the three commands again. The built app is `dist/scd41_sensor.fap`.
+
+## Radio sweeps
+
+While the app runs it also listens (never transmits) across 300 to 348, 387 to 464 and 779 to 928 MHz and logs the strongest signal in each MHz, about one full sweep every 3 seconds:
+
+```
+[rf] <first MHz>=<two hex digits per MHz, (dBm + 128) * 2>
+```

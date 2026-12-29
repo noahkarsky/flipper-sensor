@@ -3,6 +3,7 @@
 #include <gui/view_dispatcher.h>
 #include <gui/view.h>
 #include <gui/canvas.h>
+#include <notification/notification_messages.h>
 
 #include "scd4x.h"
 
@@ -15,11 +16,17 @@
 #define GRAPH_Y 22
 #define HISTORY_SIZE 90  // Number of data points to store
 
+#define POLL_PERIOD_MS 1000
+// The SCD41 delivers a reading every ~5 s. After this long without one, restart it.
+#define READING_TIMEOUT_MS 30000
+
 typedef struct {
     ViewDispatcher* view_dispatcher;
     View* view;
 
-    FuriTimer* timer;
+    NotificationApp* notifications;
+    bool backlight_on;
+    uint32_t last_activity_tick; // last good reading or (re)start attempt
 
     // latest readings
     uint16_t co2_ppm;
@@ -142,82 +149,21 @@ static void scd41_draw_callback(Canvas* canvas, void* ctx) {
     }
 }
 
-static void scd41_app_timer_cb(void* ctx) {
-    Scd41App* app = ctx;
-
-    // Simple polling approach: try read, update status; driver handles readiness.
-    Scd4xReading reading = {0};
-    Scd4xStatus st = scd4x_read_measurement(&reading);
-
-    if(st == Scd4xStatusOk) {
-        app->sensor_ok = true;
-        app->co2_ppm = reading.co2_ppm;
-        app->temp_c_x100 = reading.temp_c_x100;
-        app->rh_x100 = reading.rh_x100;
-        app->status[0] = 0;
-        
-        // Store in history for plotting
-        app->co2_history[app->history_index] = app->co2_ppm;
-        app->history_index = (app->history_index + 1) % HISTORY_SIZE;
-        if(app->history_count < HISTORY_SIZE) {
-            app->history_count++;
-        }
-    } else if(st == Scd4xStatusNotReady) {
-        app->sensor_ok = true;
-        snprintf(app->status, sizeof(app->status), "Waiting...");
-    } else {
-        app->sensor_ok = false;
-        if(st == Scd4xStatusI2c) {
-            snprintf(app->status, sizeof(app->status), "I2C error (no ACK?)");
-        } else {
-            snprintf(app->status, sizeof(app->status), "Sensor error (%d)", (int)st);
-        }
-    }
-
-    // Trigger a redraw by updating the view
-    if(app->view) {
-        view_commit_model(app->view, false);
-    }
+static void scd41_app_redraw(Scd41App* app) {
+    // The view has no model, but committing with update=true is what requests a redraw.
+    view_commit_model(app->view, true);
 }
 
-static bool scd41_app_on_back(void* context) {
-    Scd41App* app = context;
-    view_dispatcher_stop(app->view_dispatcher);
-    return true;
+static void scd41_app_set_backlight(Scd41App* app, bool on) {
+    app->backlight_on = on;
+    notification_message(
+        app->notifications,
+        on ? &sequence_display_backlight_enforce_on : &sequence_display_backlight_enforce_auto);
 }
 
-int32_t scd41_sensor_app(void* p) {
-    UNUSED(p);
+static void scd41_app_start_sensor(Scd41App* app) {
+    app->last_activity_tick = furi_get_tick();
 
-    Scd41App* app = malloc(sizeof(Scd41App));
-
-    app->view_dispatcher = view_dispatcher_alloc();
-    app->view = view_alloc();
-
-    app->sensor_ok = false;
-    app->history_index = 0;
-    app->history_count = 0;
-    snprintf(app->status, sizeof(app->status), "Starting...");
-
-    // Set global pointer for draw callback
-    g_app = app;
-
-    // Set up view with draw callback
-    view_set_draw_callback(app->view, scd41_draw_callback);
-
-    // Attach to GUI
-    Gui* gui = furi_record_open(RECORD_GUI);
-    view_dispatcher_attach_to_gui(app->view_dispatcher, gui, ViewDispatcherTypeFullscreen);
-
-    // Use view directly as the single view
-    view_dispatcher_add_view(app->view_dispatcher, 0, app->view);
-    view_dispatcher_switch_to_view(app->view_dispatcher, 0);
-
-    // Event handling
-    view_dispatcher_set_event_callback_context(app->view_dispatcher, app);
-    view_dispatcher_set_navigation_event_callback(app->view_dispatcher, scd41_app_on_back);
-
-    // Init sensor
     Scd4xStatus init_st = scd4x_start_periodic_measurement();
     if(init_st != Scd4xStatusOk) {
         app->sensor_ok = false;
@@ -245,16 +191,119 @@ int32_t scd41_sensor_app(void* p) {
         app->sensor_ok = true;
         snprintf(app->status, sizeof(app->status), "Warming up...");
     }
+}
 
-    // Poll timer (SCD41 updates ~5s)
-    app->timer = furi_timer_alloc(scd41_app_timer_cb, FuriTimerTypePeriodic, app);
-    furi_timer_start(app->timer, furi_kernel_get_tick_frequency() * 1);
+static void scd41_app_tick_cb(void* ctx) {
+    Scd41App* app = ctx;
+
+    // Simple polling approach: try read, update status; driver handles readiness.
+    Scd4xReading reading = {0};
+    Scd4xStatus st = scd4x_read_measurement(&reading);
+
+    if(st == Scd4xStatusOk) {
+        app->sensor_ok = true;
+        app->last_activity_tick = furi_get_tick();
+        app->co2_ppm = reading.co2_ppm;
+        app->temp_c_x100 = reading.temp_c_x100;
+        app->rh_x100 = reading.rh_x100;
+        app->status[0] = 0;
+        FURI_LOG_I(
+            TAG,
+            "co2=%u ppm temp=%d.%02d C rh=%d%%",
+            app->co2_ppm,
+            app->temp_c_x100 / 100,
+            abs(app->temp_c_x100 % 100),
+            app->rh_x100 / 100);
+        
+        // Store in history for plotting
+        app->co2_history[app->history_index] = app->co2_ppm;
+        app->history_index = (app->history_index + 1) % HISTORY_SIZE;
+        if(app->history_count < HISTORY_SIZE) {
+            app->history_count++;
+        }
+    } else if(st == Scd4xStatusNotReady) {
+        app->sensor_ok = true;
+        snprintf(app->status, sizeof(app->status), "Waiting...");
+    } else {
+        app->sensor_ok = false;
+        if(st == Scd4xStatusI2c) {
+            snprintf(app->status, sizeof(app->status), "I2C error (no ACK?)");
+        } else {
+            snprintf(app->status, sizeof(app->status), "Sensor error (%d)", (int)st);
+        }
+    }
+
+    // Recover without help if the sensor was unplugged, reset or stopped measuring.
+    if(furi_get_tick() - app->last_activity_tick > furi_ms_to_ticks(READING_TIMEOUT_MS)) {
+        FURI_LOG_W(TAG, "No reading for %d s, restarting sensor", READING_TIMEOUT_MS / 1000);
+        scd41_app_start_sensor(app);
+    }
+
+    scd41_app_redraw(app);
+}
+
+// Only a long press on Back exits, so a bumped button does not stop the measuring.
+static bool scd41_app_on_input(InputEvent* event, void* context) {
+    Scd41App* app = context;
+    if(event->key == InputKeyBack) {
+        if(event->type == InputTypeLong) view_dispatcher_stop(app->view_dispatcher);
+        return true;
+    }
+    if(event->key == InputKeyOk && event->type == InputTypeShort) {
+        scd41_app_set_backlight(app, !app->backlight_on);
+        return true;
+    }
+    return false;
+}
+
+int32_t scd41_sensor_app(void* p) {
+    UNUSED(p);
+
+    Scd41App* app = malloc(sizeof(Scd41App));
+
+    app->view_dispatcher = view_dispatcher_alloc();
+    app->view = view_alloc();
+
+    app->sensor_ok = false;
+    app->history_index = 0;
+    app->history_count = 0;
+    snprintf(app->status, sizeof(app->status), "Starting...");
+
+    // Set global pointer for draw callback
+    g_app = app;
+
+    // Set up view with draw callback
+    view_set_draw_callback(app->view, scd41_draw_callback);
+    view_set_context(app->view, app);
+    view_set_input_callback(app->view, scd41_app_on_input);
+
+    // Attach to GUI
+    Gui* gui = furi_record_open(RECORD_GUI);
+    view_dispatcher_attach_to_gui(app->view_dispatcher, gui, ViewDispatcherTypeFullscreen);
+
+    // Use view directly as the single view
+    view_dispatcher_add_view(app->view_dispatcher, 0, app->view);
+    view_dispatcher_switch_to_view(app->view_dispatcher, 0);
+
+    // Event handling
+    view_dispatcher_set_event_callback_context(app->view_dispatcher, app);
+    // Polling runs on this app's own thread, so slow I2C never blocks the system timers.
+    view_dispatcher_set_tick_event_callback(
+        app->view_dispatcher, scd41_app_tick_cb, furi_ms_to_ticks(POLL_PERIOD_MS));
+
+    // Keep the screen lit until the user turns it off with OK.
+    app->notifications = furi_record_open(RECORD_NOTIFICATION);
+    scd41_app_set_backlight(app, true);
+
+    // Init sensor
+    scd41_app_start_sensor(app);
+    scd41_app_redraw(app);
 
     view_dispatcher_run(app->view_dispatcher);
 
     // Cleanup
-    furi_timer_stop(app->timer);
-    furi_timer_free(app->timer);
+    scd41_app_set_backlight(app, false);
+    furi_record_close(RECORD_NOTIFICATION);
 
     scd4x_stop_periodic_measurement();
 

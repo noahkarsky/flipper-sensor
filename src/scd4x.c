@@ -23,7 +23,7 @@ Scd4xStatus scd4x_scan(uint8_t* addrs, size_t addrs_cap, size_t* out_count) {
 
     furi_hal_i2c_acquire(&furi_hal_i2c_handle_external);
     for(uint8_t addr = 0x03; addr <= 0x77; addr++) {
-        if(furi_hal_i2c_is_device_ready(&furi_hal_i2c_handle_external, addr, 20)) {
+        if(furi_hal_i2c_is_device_ready(&furi_hal_i2c_handle_external, addr << 1, 20)) {
             if(found < addrs_cap) {
                 addrs[found] = addr;
             }
@@ -115,6 +115,10 @@ Scd4xStatus scd4x_start_periodic_measurement(void) {
     bool present = furi_hal_i2c_is_device_ready(&furi_hal_i2c_handle_external, SCD4X_ADDR, 50);
     furi_hal_i2c_release(&furi_hal_i2c_handle_external);
     if(!present) return Scd4xStatusI2c;
+
+    // The sensor keeps its 3V3 power when the app exits or crashes, so it may still be
+    // measuring, and it rejects a start command in that state. Stop it first.
+    scd4x_stop_periodic_measurement();
 
     return scd4x_write_cmd(CMD_START_PERIODIC_MEASUREMENT);
 }
